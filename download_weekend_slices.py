@@ -15,6 +15,7 @@ import random
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 SUPPORTED = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -29,12 +30,40 @@ def write_manifest(rows: list[dict[str, str]], path: Path) -> None:
         writer.writerows(rows)
 
 
-def collect_hf_commfor(output: Path, real_count: int = 1000, fake_count: int = 1000) -> list[dict[str, str]]:
+def collect_hf_commfor(
+    output: Path,
+    real_count: int = 1000,
+    fake_count: int = 1000,
+    shard_count: int = 32,
+) -> list[dict[str, str]]:
     from datasets import load_dataset
+    import requests
 
     output.mkdir(parents=True, exist_ok=True)
+    listing = requests.get(
+        "https://huggingface.co/api/datasets/OwensLab/CommunityForensics-Eval/tree/main",
+        params={"path": "data", "recursive": "false", "expand": "true", "limit": 1000},
+        timeout=60,
+    )
+    listing.raise_for_status()
+    parquet_files = [
+        item for item in listing.json()
+        if str(item.get("path", "")).endswith(".parquet")
+        and int(item.get("size", 0)) <= 25_000_000
+    ]
+    parquet_files.sort(key=lambda item: item["path"])
+    if len(parquet_files) < shard_count:
+        raise RuntimeError(f"found only {len(parquet_files)} bounded CompEval shards")
+    indexes = np.linspace(0, len(parquet_files) - 1, shard_count, dtype=int)
+    selected_files = [parquet_files[int(index)] for index in sorted(set(indexes))]
+    urls = [
+        "https://huggingface.co/datasets/OwensLab/CommunityForensics-Eval/resolve/main/"
+        + item["path"]
+        for item in selected_files
+    ]
     dataset = load_dataset(
-        "OwensLab/CommunityForensics-Eval",
+        "parquet",
+        data_files={"CompEval": urls},
         split="CompEval",
         streaming=True,
     ).shuffle(seed=42, buffer_size=2000)
@@ -69,6 +98,7 @@ def collect_hf_commfor(output: Path, real_count: int = 1000, fake_count: int = 1
                 "image_name": item.get("image_name"),
                 "model_name": item.get("model_name"),
                 "label_mapping_verified": "dataset_card_0_real_1_fake",
+                "selected_shard_count": len(selected_files),
             }, sort_keys=True),
         })
         kept[label] += 1
@@ -112,12 +142,20 @@ def main() -> None:
     parser.add_argument("--communityforensics", action="store_true")
     parser.add_argument("--commfor-real", type=int, default=1000)
     parser.add_argument("--commfor-fake", type=int, default=1000)
+    parser.add_argument("--commfor-shards", type=int, default=32)
     parser.add_argument("--cifar-root", type=Path)
     parser.add_argument("--imd-root", type=Path)
     args = parser.parse_args()
     rows: list[dict[str, str]] = []
     if args.communityforensics:
-        rows.extend(collect_hf_commfor(args.output / "communityforensics", args.commfor_real, args.commfor_fake))
+        rows.extend(
+            collect_hf_commfor(
+                args.output / "communityforensics",
+                args.commfor_real,
+                args.commfor_fake,
+                args.commfor_shards,
+            )
+        )
     if args.cifar_root:
         rows.extend(collect_directory(args.cifar_root, "CIFAR-Synthetic-Evidence", "provided"))
     if args.imd_root:
