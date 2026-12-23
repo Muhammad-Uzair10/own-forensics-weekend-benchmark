@@ -41,8 +41,8 @@ def collect_hf_commfor(
 
     output.mkdir(parents=True, exist_ok=True)
     listing = requests.get(
-        "https://huggingface.co/api/datasets/OwensLab/CommunityForensics-Eval/tree/main",
-        params={"path": "data", "recursive": "false", "expand": "true", "limit": 1000},
+        "https://huggingface.co/api/datasets/OwensLab/CommunityForensics-Eval/tree/main/data",
+        params={"recursive": "false", "expand": "true", "limit": 1000},
         timeout=60,
     )
     listing.raise_for_status()
