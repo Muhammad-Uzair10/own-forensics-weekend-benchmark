@@ -59,10 +59,49 @@ MANIFEST_FIELDS = (
 SUPPORTED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PHASH_MAX_DISTANCE = 8
 EMBEDDING_MIN_COSINE = 0.985
+V5_GROUP_NAMES = ("chromaticity_local", "residual_edge", "frequency_blocks")
+KNOWN_CAPTURE_GROUP_WIDTHS = {
+    "chromaticity_local": 102,
+    "residual_edge": 413,
+    "frequency_blocks": 192,
+    "byte_markov": 256,
+}
 
 
 def is_image_path(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_SUFFIXES
+
+
+def project_v5_groups(
+    vectors: np.ndarray,
+    source_names: tuple[str, ...],
+) -> np.ndarray:
+    """Drop byte/container groups using the frozen extractor schema."""
+
+    values = np.asarray(vectors, dtype=np.float32)
+    if values.ndim != 2:
+        raise ValueError("capture vectors must be a 2D array")
+    widths: dict[str, int] = {}
+    offset = 0
+    for index, name in enumerate(source_names):
+        if name in KNOWN_CAPTURE_GROUP_WIDTHS:
+            width = KNOWN_CAPTURE_GROUP_WIDTHS[name]
+        elif index == len(source_names) - 1:
+            width = values.shape[1] - offset
+        else:
+            raise ValueError(f"unknown capture feature group width: {name}")
+        widths[name] = width
+        offset += width
+    pieces = []
+    for selected in V5_GROUP_NAMES:
+        if selected not in widths:
+            raise ValueError(f"missing v5 feature group: {selected}")
+        start = sum(widths[name] for name in source_names[:source_names.index(selected)])
+        pieces.append(values[:, start : start + widths[selected]])
+    projected = np.concatenate(pieces, axis=1)
+    if projected.shape[1] != 707:
+        raise ValueError(f"v5 projection has width {projected.shape[1]}, expected 707")
+    return projected.astype(np.float32)
 
 
 def sha256(path: Path) -> str:
@@ -287,7 +326,6 @@ def _model_results(paths: list[Path], models: tuple[Any, Any, Any, Any]) -> dict
         capture_image_vector,
         out_of_distribution_score,
     )
-    from train_capture_classifier_no_byte_local import project_groups
 
     torch_module, device, content_pack, capture_pack = models
     content_model, content_checkpoint = content_pack
@@ -319,7 +357,7 @@ def _model_results(paths: list[Path], models: tuple[Any, Any, Any, Any]) -> dict
         with Image.open(path) as opened:
             image = opened.convert("RGB").copy()
         vector, names = capture_image_vector(image, path.read_bytes())
-        vectors.append(project_groups(vector[None, :], tuple(names))[0])
+        vectors.append(project_v5_groups(vector[None, :], tuple(names))[0])
     standardized = standardizer.transform(np.stack(vectors))
     with torch.no_grad():
         logits, _ = capture_model(torch.tensor(standardized, dtype=torch.float32, device=device))
