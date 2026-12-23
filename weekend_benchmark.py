@@ -278,7 +278,7 @@ def _load_torch_models(device: str) -> tuple[Any, Any, Any, Any]:
     return torch, torch_device, (content_model, content_checkpoint), (capture_model, capture_checkpoint, standardizer)
 
 
-def _model_result(path: Path, models: tuple[Any, Any, Any, Any]) -> dict[str, Any]:
+def _model_results(paths: list[Path], models: tuple[Any, Any, Any, Any]) -> dict[str, dict[str, Any]]:
     import torch
     from torch.utils.data import DataLoader
     from forensics_core import ForensicsDataset
@@ -292,22 +292,35 @@ def _model_result(path: Path, models: tuple[Any, Any, Any, Any]) -> dict[str, An
     torch_module, device, content_pack, capture_pack = models
     content_model, content_checkpoint = content_pack
     capture_model, capture_checkpoint, standardizer = capture_pack
-    dataset = ForensicsDataset([{"path": str(path), "label": 0, "split": "test"}], image_size=224, view_count=4)
-    batch = next(iter(DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)))
+    dataset = ForensicsDataset(
+        [{"path": str(path), "label": 0, "split": "test"} for path in paths],
+        image_size=224,
+        view_count=4,
+    )
+    loader = DataLoader(dataset, batch_size=min(32, len(paths)), shuffle=False, num_workers=0)
+    content_probabilities: list[float] = []
+    content_uncertainties: list[float] = []
     with torch.no_grad():
-        output = content_model(batch["image"].to(device), batch["views"].to(device))
-        content_probability = float(torch.sigmoid(output["logits"]).cpu().item())
-        content_uncertainty = float(output["uncertainty"].cpu().item())
+        for batch in loader:
+            output = content_model(batch["image"].to(device), batch["views"].to(device))
+            content_probabilities.extend(
+                torch.sigmoid(output["logits"]).float().cpu().numpy().tolist()
+            )
+            content_uncertainties.extend(
+                output["uncertainty"].float().cpu().numpy().tolist()
+            )
     content_threshold = float(content_checkpoint.get("validation_threshold", 0.3))
     content_policy = None
     if CONTENT_POLICY.exists():
         content_policy = json.loads(CONTENT_POLICY.read_text(encoding="utf-8"))["policy"]
     from PIL import Image
-    with Image.open(path) as opened:
-        image = opened.convert("RGB").copy()
-    vector, names = capture_image_vector(image, path.read_bytes())
-    projected = project_groups(vector[None, :], tuple(names))
-    standardized = standardizer.transform(projected)
+    vectors: list[np.ndarray] = []
+    for path in paths:
+        with Image.open(path) as opened:
+            image = opened.convert("RGB").copy()
+        vector, names = capture_image_vector(image, path.read_bytes())
+        vectors.append(project_groups(vector[None, :], tuple(names))[0])
+    standardized = standardizer.transform(np.stack(vectors))
     with torch.no_grad():
         logits, _ = capture_model(torch.tensor(standardized, dtype=torch.float32, device=device))
         capture_probabilities = torch.softmax(logits, dim=1).cpu().numpy()
@@ -317,38 +330,52 @@ def _model_result(path: Path, models: tuple[Any, Any, Any, Any]) -> dict[str, An
         capture_ood,
         capture_checkpoint["abstention_policy"],
     )
-    capture_prediction = int(applied["predictions"][0])
     capture_names = ("original_file", "digital_screenshot", "camera_screen_recapture")
-    content_prediction = -1
-    content_reason = ""
     if content_policy is None:
-        content_prediction = int(content_probability >= content_threshold)
+        content_predictions = (np.asarray(content_probabilities) >= content_threshold).astype(np.int64)
+        content_reasons = np.full(len(paths), "", dtype=object)
     else:
         from decision_policy import apply_binary_abstention_policy
         applied_content = apply_binary_abstention_policy(
-            np.asarray([content_probability]),
-            np.asarray([content_uncertainty]),
+            np.asarray(content_probabilities),
+            np.asarray(content_uncertainties),
             content_policy,
         )
-        content_prediction = int(applied_content["predictions"][0])
-        content_reason = str(applied_content["reasons"][0])
-    return {
-        "content": {
-            "ai_generated_probability": content_probability,
-            "uncertainty": content_uncertainty,
-            "prediction": "unknown" if content_prediction < 0 else ("ai_generated" if content_prediction else "real"),
-            "unknown_reason": content_reason or None,
-        },
-        "capture": {
-            "probabilities": {
-                name: float(value) for name, value in zip(capture_names, capture_probabilities[0])
+        content_predictions = applied_content["predictions"]
+        content_reasons = applied_content["reasons"]
+    results: dict[str, dict[str, Any]] = {}
+    for index, path in enumerate(paths):
+        capture_prediction = int(applied["predictions"][index])
+        results[str(path)] = {
+            "content": {
+                "ai_generated_probability": float(content_probabilities[index]),
+                "uncertainty": float(content_uncertainties[index]),
+                "prediction": (
+                    "unknown" if content_predictions[index] < 0
+                    else "ai_generated" if content_predictions[index]
+                    else "real"
+                ),
+                "unknown_reason": str(content_reasons[index]) or None,
             },
-            "ood_score": float(capture_ood[0]),
-            "prediction": "unknown" if capture_prediction < 0 else capture_names[capture_prediction],
-            "unknown_reason": str(applied["reasons"][0]) or None,
-        },
-        "model_status": "completed",
-    }
+            "capture": {
+                "probabilities": {
+                    name: float(value)
+                    for name, value in zip(capture_names, capture_probabilities[index])
+                },
+                "ood_score": float(capture_ood[index]),
+                "prediction": (
+                    "unknown" if capture_prediction < 0
+                    else capture_names[capture_prediction]
+                ),
+                "unknown_reason": str(applied["reasons"][index]) or None,
+            },
+            "model_status": "completed",
+        }
+    return results
+
+
+def _model_result(path: Path, models: tuple[Any, Any, Any, Any]) -> dict[str, Any]:
+    return _model_results([path], models)[str(path)]
 
 
 def rank_auc(labels: np.ndarray, scores: np.ndarray) -> float | None:
@@ -476,6 +503,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = output_dir / "predictions.jsonl"
     records: list[dict[str, Any]] = []
+    model_results: dict[str, dict[str, Any]] = {}
+    if models is not None:
+        image_paths = [
+            Path(row["path"])
+            for row in rows
+            if Path(row["path"]).exists() and is_image_path(Path(row["path"]))
+        ]
+        for start in range(0, len(image_paths), args.batch_size):
+            batch_paths = image_paths[start : start + args.batch_size]
+            try:
+                model_results.update(_model_results(batch_paths, models))
+            except Exception as exc:
+                model_error = f"{type(exc).__name__}: {exc}"
     with jsonl_path.open("w", encoding="utf-8") as handle:
         for row in rows:
             path = Path(row["path"])
@@ -492,9 +532,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "c2pa": c2pa_result(path) if path.exists() else {"status": "unknown", "reason": "missing_image"},
                 "duplicate": duplicate_result(path, reference_index) if path.exists() else {"status": "unknown", "match": False, "reason": "missing_image"},
             }
-            if models is not None and path.exists() and is_image_path(path):
+            if str(path) in model_results:
                 try:
-                    record.update(_model_result(path, models))
+                    record.update(model_results[str(path)])
                 except Exception as exc:
                     record["model_status"] = "unknown"
                     record["model_error"] = f"{type(exc).__name__}: {exc}"
@@ -616,6 +656,7 @@ def main() -> None:
     run_parser.add_argument("--manifest", type=Path, required=True)
     run_parser.add_argument("--output", type=Path, default=RUN)
     run_parser.add_argument("--device", default="")
+    run_parser.add_argument("--batch-size", type=int, default=32)
     run_parser.add_argument("--skip-models", action="store_true")
     args = parser.parse_args()
     result = freeze(args) if args.command == "freeze" else run(args)
