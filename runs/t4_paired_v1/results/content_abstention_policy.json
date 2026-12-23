@@ -1,0 +1,24 @@
+{
+  "status": "completed",
+  "checkpoint": "runs/t4_paired_v1/results/content_model.pt",
+  "checkpoint_sha256": "13f13745b8078a4585f5bea105bca1da0a4663ecec7e9b0424d7b72a1ed6443a",
+  "device": "cpu",
+  "validation_rows": 150,
+  "prediction_threshold": 0.3,
+  "policy": {
+    "confidence_gate": 0.56,
+    "uncertainty_gate": 0.7316434639692306,
+    "prediction_threshold": 0.3,
+    "validation_coverage": 0.98,
+    "validation_selective_accuracy": 0.9387755102040817
+  },
+  "contract": {
+    "accepted_prediction": "0 or 1",
+    "unknown_prediction": -1,
+    "unknown_reasons": [
+      "reference_identity_match",
+      "low_confidence_or_high_uncertainty"
+    ]
+  },
+  "warning": "Validation-fitted research policy; external calibration and OOD validation remain required."
+}

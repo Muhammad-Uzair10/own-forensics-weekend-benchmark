@@ -1,0 +1,10 @@
+# Optional dependencies for the frozen weekend benchmark.
+# The frozen local models run with the repository's existing torch, numpy and
+# Pillow installation.  Install these only when running the corresponding
+# external slices.
+datasets>=3.0
+transformers>=5.4.0
+reportlab>=4.0
+c2pa-python>=0.39.2
+# Install the C2PA reader according to the platform-supported contentauth
+# release; the runner treats an unavailable reader as neutral/unknown.

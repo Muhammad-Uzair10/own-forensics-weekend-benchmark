@@ -1,0 +1,4 @@
+﻿benchmark_cache/
+runs/weekend_benchmark_v1/
+__pycache__/
+*.log
