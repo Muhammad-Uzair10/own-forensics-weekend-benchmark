@@ -25,9 +25,11 @@ def rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
-def infer_positive_index(config: Any, explicit: int | None) -> int:
+def infer_positive_index(config: Any, explicit: int | None) -> int | None:
     if explicit is not None:
         return explicit
+    if int(getattr(config, "num_labels", 2)) == 1:
+        return None
     labels = getattr(config, "id2label", {}) or {}
     for index, label in labels.items():
         text = str(label).lower()
@@ -79,9 +81,17 @@ def main() -> None:
             inputs = processor(images=images, return_tensors="pt").to(device)
             with torch.no_grad():
                 logits = model(**inputs).logits
-                probabilities = torch.softmax(logits, dim=1).cpu().numpy()
+                if positive_index is None:
+                    probabilities = logits.cpu().numpy()
+                else:
+                    probabilities = torch.softmax(logits, dim=1).cpu().numpy()
             for row, probability in zip(valid_rows, probabilities):
-                score = float(probability[positive_index])
+                if positive_index is None:
+                    score = float(1.0 / (1.0 + np.exp(-probability[0])))
+                    score_convention = "single_logit_sigmoid"
+                else:
+                    score = float(probability[positive_index])
+                    score_convention = "softmax_positive_index"
                 handle.write(json.dumps({
                     "image_id": row["image_id"],
                     "dataset": row["dataset"],
@@ -89,6 +99,7 @@ def main() -> None:
                     "status": "completed",
                     "model": args.model,
                     "positive_index": positive_index,
+                    "score_convention": score_convention,
                     "ai_generated_probability": score,
                     "predicted_label": int(score >= 0.5),
                 }) + "\n")
@@ -98,6 +109,9 @@ def main() -> None:
         "device": str(device),
         "rows": len(items),
         "positive_index": positive_index,
+        "score_convention": (
+            "single_logit_sigmoid" if positive_index is None else "softmax_positive_index"
+        ),
         "threshold": 0.5,
         "warning": "Published comparator output is a model signal, not a provenance or truth verdict.",
     }, indent=2))
