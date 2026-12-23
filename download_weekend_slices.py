@@ -41,14 +41,15 @@ def collect_hf_commfor(
 
     output.mkdir(parents=True, exist_ok=True)
     listing = requests.get(
-        "https://huggingface.co/api/datasets/OwensLab/CommunityForensics-Eval/tree/main/data",
-        params={"recursive": "false", "expand": "true", "limit": 1000},
+        "https://huggingface.co/api/datasets/OwensLab/CommunityForensics-Eval/tree/main",
+        params={"recursive": "true", "limit": 1000},
         timeout=60,
     )
     listing.raise_for_status()
     parquet_files = [
         item for item in listing.json()
-        if str(item.get("path", "")).endswith(".parquet")
+        if str(item.get("path", "")).startswith("data/")
+        and str(item.get("path", "")).endswith(".parquet")
         and int(item.get("size", 0)) <= 25_000_000
     ]
     parquet_files.sort(key=lambda item: item["path"])
